@@ -28,6 +28,7 @@ usage() {
   echo "-i  import (offline mode) from extract.sh"
   echo "-e  Include export of sudo rules / sudoers file"
   echo "-r  Enter report name"
+  echo "-j  Generate JSON report (findings.json) in the export directory"
   echo "-p        path where to save export and report"
   echo "-s        Supply user password for sudo checks (NOT SECURE)"
   #               echo "-t        Include thorough (lengthy) tests"
@@ -2061,6 +2062,248 @@ echo -e "${BOLD}${YELLOW}[21/21] ====== App/Device Related Sudo vuln/misconfig =
 }
 
 #------------------------------------------------------
+# JSON report helper functions (used by -j flag)
+#------------------------------------------------------
+
+json_escape() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\n'/\\n}"
+  s="${s//$'\r'/\\r}"
+  s="${s//$'\t'/\\t}"
+  printf '%s' "$s"
+}
+
+strip_ansi() {
+  sed $'s/\033\\[[0-9;]*m//g'
+}
+
+is_finding() {
+  case "$1" in
+    *"Vulnerable to CVE-"*) return 0 ;;
+    *"Potentially vulnerable to CVE-"*) return 0 ;;
+    *"Highly probable that sudo is VULNERABLE"*) return 0 ;;
+    *"Excessive Privilege detected"*) return 0 ;;
+    *"Vulnerable to sudo backdooring"*) return 0 ;;
+    *"It is possible to impersonate user:"*) return 0 ;;
+    *"Potential root impersonation"*) return 0 ;;
+    *"Potential user impersonation"*) return 0 ;;
+    *"File owner hijacking possible"*) return 0 ;;
+    *"File permission hijacking possible"*) return 0 ;;
+    *"LD_PRELOAD is set"*) return 0 ;;
+    *"LD_LIBRARY_PATH is set"*) return 0 ;;
+    *"Vulnerable to Path Hijacking"*) return 0 ;;
+    *"Potentially vulnerable to Path Hijacking"*) return 0 ;;
+    *"Potentially vulnerable to MITRE"*) return 0 ;;
+    *"vulnerable to the CVE-2014-0106"*) return 0 ;;
+    *"current user is the directory owner of the missing file"*) return 0 ;;
+    *"current user is the directory owner of the script"*) return 0 ;;
+    *"/etc/sudoers is readable"*) return 0 ;;
+    *"Custom SUID binary found with sudo command"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+determine_severity() {
+  local line="$1"
+  case "$line" in
+    *"Potential root impersonation"*)               echo "critical" ;;
+    *"Vulnerable to CVE-"*)                         echo "high" ;;
+    *"Potentially vulnerable to CVE-"*)             echo "high" ;;
+    *"Highly probable that sudo is VULNERABLE"*)    echo "high" ;;
+    *"Excessive Privilege detected"*)               echo "high" ;;
+    *"Vulnerable to sudo backdooring"*)             echo "high" ;;
+    *"It is possible to impersonate user:"*)        echo "high" ;;
+    *"Potential user impersonation"*)               echo "high" ;;
+    *"LD_PRELOAD is set"*)                          echo "high" ;;
+    *"LD_LIBRARY_PATH is set"*)                     echo "high" ;;
+    *"Vulnerable to Path Hijacking"*)               echo "high" ;;
+    *"vulnerable to the CVE-2014-0106"*)            echo "high" ;;
+    *"current user is the directory owner of the missing file"*) echo "high" ;;
+    *"current user is the directory owner of the script"*)       echo "high" ;;
+    *"Custom SUID binary found with sudo command"*) echo "high" ;;
+    *"File owner hijacking possible"*)              echo "medium" ;;
+    *"File permission hijacking possible"*)         echo "medium" ;;
+    *"Potentially vulnerable to Path Hijacking"*)   echo "medium" ;;
+    *"Potentially vulnerable to MITRE"*)            echo "medium" ;;
+    *"/etc/sudoers is readable"*)                   echo "medium" ;;
+    *)                                              echo "low" ;;
+  esac
+}
+
+generate_json_report() {
+  local raw_file="$1"
+  local json_file="$2"
+
+  # -- Collect metadata independently (parent-shell safe) --
+  local _meta_version
+  _meta_version=$(echo "$version" | sed 's/^version *//')
+  local _meta_host
+  _meta_host=$(hostname 2>/dev/null || echo "unknown")
+  local _meta_user
+  _meta_user=$(whoami 2>/dev/null || echo "unknown")
+  local _meta_sudover
+  if [ -n "$import" ]; then
+    _meta_sudover=$(grep "Sudo version" "$import" 2>/dev/null | head -1)
+  else
+    _meta_sudover=$(sudo -V 2>/dev/null | grep "Sudo version" 2>/dev/null | head -1)
+  fi
+  _meta_sudover="${_meta_sudover:-unknown}"
+  local _meta_ts
+  _meta_ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || date +"%Y-%m-%dT%H:%M:%S")
+
+  # -- Strip ANSI codes --
+  local cleaned_file="${raw_file}.cleaned"
+  strip_ansi < "$raw_file" > "$cleaned_file"
+
+  # -- Parse findings --
+  local findings_file="${raw_file}.findings"
+  : > "$findings_file"
+
+  local current_section=0
+  local current_title=""
+  local finding_id=0
+  local in_finding=0
+  local f_title="" f_severity="" f_section=0 f_section_title="" f_detail=""
+  local count_critical=0 count_high=0 count_medium=0 count_low=0
+
+  # Function to finalize and write the current finding
+  _flush_finding() {
+    if [ "$in_finding" -eq 1 ] && [ -n "$f_title" ]; then
+      # Trim trailing whitespace/newlines from detail
+      f_detail=$(echo "$f_detail" | sed '/^[[:space:]]*$/d' | sed -e :a -e '/^[[:space:]]*$/d;N;ba' 2>/dev/null || echo "$f_detail")
+
+      local esc_title esc_detail esc_stitle
+      esc_title=$(json_escape "$f_title")
+      esc_detail=$(json_escape "$f_detail")
+      esc_stitle=$(json_escape "$f_section_title")
+
+      local comma=""
+      if [ "$finding_id" -gt 1 ]; then
+        comma=","
+      fi
+
+      printf '%s\n    {\n      "id": %d,\n      "section": %d,\n      "section_title": "%s",\n      "severity": "%s",\n      "title": "%s",\n      "detail": "%s"\n    }' \
+        "$comma" "$finding_id" "$f_section" "$esc_stitle" "$f_severity" "$esc_title" "$esc_detail" >> "$findings_file"
+
+      case "$f_severity" in
+        critical) count_critical=$((count_critical + 1)) ;;
+        high)     count_high=$((count_high + 1)) ;;
+        medium)   count_medium=$((count_medium + 1)) ;;
+        low)      count_low=$((count_low + 1)) ;;
+      esac
+    fi
+    in_finding=0
+    f_title=""
+    f_detail=""
+  }
+
+  while IFS= read -r line || [ -n "$line" ]; do
+    # Detect section header: [N/21] ====== Title ======
+    if echo "$line" | grep -qE '^\[([0-9]+)/21\] ====== .+ ======'; then
+      _flush_finding
+      current_section=$(echo "$line" | sed 's/^\[\([0-9]*\)\/.*/\1/')
+      current_title=$(echo "$line" | sed 's/^\[[0-9]*\/21\] ====== //;s/ ====== *$//')
+      continue
+    fi
+
+    # Detect section completion marker
+    if echo "$line" | grep -qE '^\[@\] Check \['; then
+      _flush_finding
+      continue
+    fi
+
+    # Detect scan completion marker
+    if echo "$line" | grep -qF 'SCAN_COMPLETED'; then
+      _flush_finding
+      continue
+    fi
+
+    # Check if this line is a finding trigger
+    if is_finding "$line"; then
+      _flush_finding
+      finding_id=$((finding_id + 1))
+      in_finding=1
+      f_section=$current_section
+      f_section_title="$current_title"
+      f_severity=$(determine_severity "$line")
+      # Clean the title: remove [+], [-], [*] prefixes
+      f_title=$(echo "$line" | sed 's/^\[[-+*\/]*\] *//')
+      f_detail=""
+      continue
+    fi
+
+    # If in a finding, collect detail lines
+    if [ "$in_finding" -eq 1 ]; then
+      # Stop on blank line or separator
+      if [ -z "$(echo "$line" | tr -d '[:space:]')" ]; then
+        _flush_finding
+        continue
+      fi
+      if echo "$line" | grep -qE '^-{5,}'; then
+        _flush_finding
+        continue
+      fi
+      # Append as detail (strip prefix markers)
+      local cleaned_line
+      cleaned_line=$(echo "$line" | sed 's/^\[[-+*\/]*\] *//')
+      if [ -n "$f_detail" ]; then
+        f_detail="${f_detail}
+${cleaned_line}"
+      else
+        f_detail="$cleaned_line"
+      fi
+    fi
+
+  done < "$cleaned_file"
+
+  # Flush any remaining finding
+  _flush_finding
+
+  local total=$((count_critical + count_high + count_medium + count_low))
+
+  # -- Escape metadata strings --
+  local esc_version esc_host esc_user esc_sudover esc_ts
+  esc_version=$(json_escape "$_meta_version")
+  esc_host=$(json_escape "$_meta_host")
+  esc_user=$(json_escape "$_meta_user")
+  esc_sudover=$(json_escape "$_meta_sudover")
+  esc_ts=$(json_escape "$_meta_ts")
+
+  # -- Assemble final JSON --
+  {
+    printf '{\n'
+    printf '  "scan_metadata": {\n'
+    printf '    "tool": "SUDO_KILLER",\n'
+    printf '    "version": "%s",\n' "$esc_version"
+    printf '    "hostname": "%s",\n' "$esc_host"
+    printf '    "user": "%s",\n' "$esc_user"
+    printf '    "sudo_version": "%s",\n' "$esc_sudover"
+    printf '    "timestamp": "%s"\n' "$esc_ts"
+    printf '  },\n'
+    printf '  "findings": ['
+    if [ -s "$findings_file" ]; then
+      printf '\n'
+      cat "$findings_file"
+      printf '\n  '
+    fi
+    printf '],\n'
+    printf '  "summary": {\n'
+    printf '    "total": %d,\n' "$total"
+    printf '    "critical": %d,\n' "$count_critical"
+    printf '    "high": %d,\n' "$count_high"
+    printf '    "medium": %d,\n' "$count_medium"
+    printf '    "low": %d\n' "$count_low"
+    printf '  }\n'
+    printf '}\n'
+  } > "$json_file"
+
+  # Cleanup temp files
+  rm -f "$cleaned_file" "$findings_file"
+}
+
+#------------------------------------------------------
 
 footer() {
   echo -e "\n${GREEN}[*##################### SCAN_COMPLETED ##########################*] ${RESET} "
@@ -2075,7 +2318,7 @@ function ctrl_c() {
   echo "--------"
 }
 
-while getopts "hcaesi:r:p:" opt; do
+while getopts "hcaesi:r:p:j" opt; do
   case $opt in
   h)
     header
@@ -2102,6 +2345,9 @@ while getopts "hcaesi:r:p:" opt; do
     ;;
   p)
     path="$OPTARG"
+    ;;
+  j)
+    json_output="1"
     ;;
   \?)
     echo "Invalid option -$OPTARG" >&2
@@ -2142,7 +2388,29 @@ call_each() {
 #   call_each 2> /dev/null
 # fi
 
-if [ "$path" ]; then
+if [ "$json_output" ]; then
+  # Compute export directory (mirrors init() logic; vpath is not available in parent shell)
+  if [ "$path" ]; then
+    _sk_vpath="/$path/sudo_killer-export-$(date +'%d-%m-%y')"
+  else
+    _sk_vpath="/tmp/sudo_killer-export-$(date +'%d-%m-%y')"
+  fi
+  mkdir -p "$_sk_vpath" 2>/dev/null
+  _sk_raw_capture="$_sk_vpath/.sk_raw_capture.tmp"
+
+  if [ "$report" ]; then
+    # -j with -r: write text report AND capture raw for JSON
+    call_each 2>/dev/null | tee "$_sk_raw_capture" | tee -a "$_sk_vpath/$report" 2>/dev/null
+  else
+    # -j without -r: capture raw for JSON, still show on terminal
+    call_each 2>/dev/null | tee "$_sk_raw_capture"
+  fi
+
+  generate_json_report "$_sk_raw_capture" "$_sk_vpath/findings.json"
+  rm -f "$_sk_raw_capture"
+  echo -e "\n${BOLD}${GREEN}[+] JSON report saved to: $_sk_vpath/findings.json${RESET}"
+
+elif [ "$path" ]; then
   mkdir -p /$path/sudo_killer-export-$(date +"%d-%m-%y") 2>/dev/null
   call_each | tee -a /$path/sudo_killer-export-$(date +"%d-%m-%y")/$report 2>/dev/null
 else
