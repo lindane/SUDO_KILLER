@@ -29,6 +29,7 @@ usage() {
   echo "-e  Include export of sudo rules / sudoers file"
   echo "-r  Enter report name"
   echo "-p        path where to save export and report"
+  echo "-b        Enable sudoers backup file discovery (scan common paths)"
   echo "-s        Supply user password for sudo checks (NOT SECURE)"
   #               echo "-t        Include thorough (lengthy) tests"
   echo "-h        Displays this help text"
@@ -2062,6 +2063,41 @@ echo -e "${BOLD}${YELLOW}[21/21] ====== App/Device Related Sudo vuln/misconfig =
 
 #------------------------------------------------------
 
+checksudoersbackup() {
+  # Sudoers backup discovery - only when -b flag is used
+  if [ -n "$sudobackup" ]; then
+    echo -e "${BOLD}${YELLOW}[++] ====== Sudoers backup discovery ====== ${RESET} \n"
+
+    local backup_out="$vpath/sudoers_backups.txt"
+
+    # Reuse the search logic from SK-Tools/SK-search-sudoers.sh:
+    # grep for sudoers-related fragments across common paths, deduplicate,
+    # and exclude script/source files that are not real backups.
+    grep -ri "includedir /etc/sudoers.d\|NOPASSWD\:\|(ALL)" \
+      /mnt/ /opt/ /etc/ /home/ /app*/ /var/ /root/ /srv/ /tmp/ 2>/dev/null \
+      | sort -u \
+      | cut -d ":" -f 1 \
+      | grep -v "SK-search-sudoers\.sh\|\.sh$\|\.py$\|\.pl$\|\.c$\|\.perl$\|\.viminfo" \
+      | sort -u \
+      > "$backup_out"
+
+    local cnt
+    cnt=$(wc -l < "$backup_out" 2>/dev/null | tr -d ' ')
+
+    if [ "$cnt" -gt 0 ] 2>/dev/null; then
+      echo -e "${BOLD}${GREEN}[+] Potential sudoers backup files found: ${cnt}${RESET}"
+      echo -e "${BOLD}${GREEN}[+] Candidate list saved to: ${backup_out}${RESET}\n"
+      cat "$backup_out"
+      echo -e "\n"
+    else
+      echo -e "${BOLD}${YELLOW}[-] No sudoers backup files discovered.${RESET}\n"
+      rm -f "$backup_out" 2>/dev/null
+    fi
+  fi
+}
+
+#------------------------------------------------------
+
 footer() {
   echo -e "\n${GREEN}[*##################### SCAN_COMPLETED ##########################*] ${RESET} "
 }
@@ -2075,7 +2111,7 @@ function ctrl_c() {
   echo "--------"
 }
 
-while getopts "hcaesi:r:p:" opt; do
+while getopts "hcaebi:r:p:" opt; do
   case $opt in
   h)
     header
@@ -2087,6 +2123,9 @@ while getopts "hcaesi:r:p:" opt; do
     ;;
   a)
     appsudocve="1"
+    ;;
+  b)
+    sudobackup="1"
     ;;
   e)
     exports="1"
@@ -2123,6 +2162,7 @@ call_each() {
   checkrecurimper
   checkenvpathhijack
   checksudoappvuln
+  checksudoersbackup
   footer
 }
 
