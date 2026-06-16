@@ -30,6 +30,7 @@ usage() {
   echo "-r  Enter report name"
   echo "-p        path where to save export and report"
   echo "-s        Supply user password for sudo checks (NOT SECURE)"
+  echo "-b  Discover sudoers backup files in common paths"
   #               echo "-t        Include thorough (lengthy) tests"
   echo "-h        Displays this help text"
   echo -e "\n"
@@ -2060,6 +2061,26 @@ echo -e "${BOLD}${YELLOW}[21/21] ====== App/Device Related Sudo vuln/misconfig =
    fi
 }
 
+checksudoersbackup() {
+  if [ "$sudobackup" ]; then
+    echo -e "\n${BLUE}[*] Sudoers backup discovery ${RESET}"
+    backup_results=$(grep -ri "includedir /etc/sudoers.d\|NOPASSWD\:\|(ALL)" /mnt/ /opt/ /etc/ /home/ /app*/ 2>/dev/null \
+      | sort -u | cut -d ":" -f 1 \
+      | grep -v "SK-search-sudoers.sh\|\.sh\|\.py\|\.pl\|\.c\|\.perl\|\.viminfo" \
+      | sort -u)
+    if [ -n "$backup_results" ]; then
+      echo "$backup_results" > "$vpath/sudoers_backups.txt"
+      count=$(echo "$backup_results" | wc -l | tr -d ' ')
+    else
+      : > "$vpath/sudoers_backups.txt"
+      count=0
+    fi
+    echo -e "${YELLOW}[+] Found $count candidate sudoers backup file(s). List saved to: $vpath/sudoers_backups.txt ${RESET}"
+  else
+    echo -e "\n${BLUE}[*] Sudoers backup discovery ... skipped (enable with -b) ${RESET}"
+  fi
+}
+
 #------------------------------------------------------
 
 footer() {
@@ -2075,7 +2096,7 @@ function ctrl_c() {
   echo "--------"
 }
 
-while getopts "hcaesi:r:p:" opt; do
+while getopts "hcabesi:r:p:" opt; do
   case $opt in
   h)
     header
@@ -2087,6 +2108,9 @@ while getopts "hcaesi:r:p:" opt; do
     ;;
   a)
     appsudocve="1"
+    ;;
+  b)
+    sudobackup="1"
     ;;
   e)
     exports="1"
@@ -2123,6 +2147,7 @@ call_each() {
   checkrecurimper
   checkenvpathhijack
   checksudoappvuln
+  checksudoersbackup
   footer
 }
 
