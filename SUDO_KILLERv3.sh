@@ -30,6 +30,7 @@ usage() {
   echo "-r  Enter report name"
   echo "-p        path where to save export and report"
   echo "-s        Supply user password for sudo checks (NOT SECURE)"
+  echo "-j        Generate findings.json for SIEM consumption"
   #               echo "-t        Include thorough (lengthy) tests"
   echo "-h        Displays this help text"
   echo -e "\n"
@@ -2062,6 +2063,222 @@ echo -e "${BOLD}${YELLOW}[21/21] ====== App/Device Related Sudo vuln/misconfig =
 
 #------------------------------------------------------
 
+# generate_json <source_report_file> <output_json_file>
+# Post-processes the text report to produce a structured findings.json
+# for SIEM/pipeline consumption.  Does NOT alter the text report.
+generate_json() {
+  local _src="$1"
+  local _dst="$2"
+
+  if [ ! -f "$_src" ]; then
+    echo "[-] generate_json: source report not found: $_src" >&2
+    return 1
+  fi
+
+  # --- Primary path: Python 3 / Python 2 -----------------------------------
+  if command -v python3 >/dev/null 2>&1; then
+    _pycmd=python3
+  elif command -v python >/dev/null 2>&1; then
+    _pycmd=python
+  else
+    _pycmd=""
+  fi
+
+  if [ -n "$_pycmd" ]; then
+    "$_pycmd" - "$_src" "$_dst" <<'PYEOF'
+import sys, re, json
+from datetime import datetime
+
+src = sys.argv[1]
+dst = sys.argv[2]
+
+try:
+    with open(src, 'rb') as fh:
+        raw = fh.read().decode('utf-8', errors='replace')
+except Exception as e:
+    sys.stderr.write('[-] generate_json: read error: %s\n' % e)
+    sys.exit(1)
+
+lines = raw.splitlines()
+
+# ANSI escape stripper (CSI sequences + SGGR)
+def strip_ansi(s):
+    return re.sub(r'\x1b\[[0-9;]*[a-zA-Z]', '', s)
+
+# ---------- metadata extraction ----------
+meta_version = 'unknown'
+meta_host    = 'unknown'
+meta_user    = 'unknown'
+meta_sudover = 'unknown'
+
+for raw_line in lines:
+    cl = strip_ansi(raw_line).strip()
+    m = re.search(r'(version\s+\d+\.\d+\.\d+\S*)', cl)
+    if m and meta_version == 'unknown':
+        meta_version = m.group(1)
+    if cl.startswith('Current host:'):
+        meta_host = cl.split(':', 1)[1].strip()
+    if cl.startswith('Current user:'):
+        meta_user = cl.split(':', 1)[1].strip()
+    if 'Sudo version' in cl:
+        meta_sudover = cl.strip()
+
+# ---------- findings extraction ----------
+findings = []
+cur_section  = 0
+cur_severity = None
+cur_title    = None
+cur_detail   = []
+
+def flush():
+    global cur_title, cur_detail, cur_severity
+    if cur_title is not None:
+        findings.append({
+            'section':  cur_section,
+            'severity': cur_severity or 'medium',
+            'title':    cur_title,
+            'detail':   '\n'.join(cur_detail).strip()
+        })
+    cur_title    = None
+    cur_detail   = []
+    cur_severity = None
+
+for raw_line in lines:
+    stripped = strip_ansi(raw_line).strip()
+
+    # --- section header: [N/21] ====== Title ====== ---
+    sec_match = re.match(r'\[(\d+)/\d+\]\s+=+\s+(.+?)\s+=+\s*$', stripped)
+    if sec_match:
+        flush()
+        cur_section = int(sec_match.group(1))
+        continue
+
+    # --- severity from ANSI colour in the RAW line ---
+    def classify(raw):
+        if '\x1b[01;31m' in raw:
+            return 'high'
+        if '\x1b[01;33m' in raw:
+            return 'medium'
+        if '\x1b[01;32m' in raw:
+            return 'low'
+        return 'medium'
+
+    # --- finding markers: [+]  [-]  [++] ---
+    fmatch = re.match(r'^\[(\+\+?|\-)\]\s*(.*)', stripped)
+    if fmatch:
+        flush()
+        cur_title    = fmatch.group(2).strip()
+        cur_severity = classify(raw_line)
+        cur_detail   = []
+        continue
+
+    # --- completion / noise markers ---
+    if stripped.startswith('[@]'):
+        continue
+    if stripped.startswith('[*]') or stripped.startswith('[*#'):
+        continue
+
+    # --- detail accumulation ---
+    if cur_title is not None and stripped:
+        cur_detail.append(stripped)
+
+flush()   # flush last pending finding
+
+# ---------- assemble JSON ----------
+output = {
+    'scan': {
+        'version':      meta_version,
+        'hostname':     meta_host,
+        'user':         meta_user,
+        'sudo_version': meta_sudover,
+        'timestamp':    datetime.now().isoformat()
+    },
+    'findings': findings
+}
+
+try:
+    with open(dst, 'w') as fh:
+        json.dump(output, fh, indent=2, ensure_ascii=False)
+        fh.write('\n')
+except Exception as e:
+    sys.stderr.write('[-] generate_json: write error: %s\n' % e)
+    sys.exit(1)
+PYEOF
+    return $?
+  fi
+
+  # --- Fallback path: awk --------------------------------------------------
+  echo "[!] Python not found; generating JSON with awk (severity defaults to medium)" >&2
+  awk -v hostname="$(hostname 2>/dev/null)" \
+      -v curuser="$(whoami 2>/dev/null)" \
+      -v sudo_version_header="$(sudo -V 2>/dev/null | grep 'Sudo version' 2>/dev/null)" '
+    BEGIN {
+      section  = 0
+      n        = 0
+      title    = ""
+      detail   = ""
+      severity = "medium"
+      ver      = "unknown"
+    }
+    {
+      cl = $0
+      gsub(/\x1b\[[0-9;]*[a-zA-Z]/, "", cl)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", cl)
+    }
+    cl ~ /version [0-9]+\.[0-9]+\.[0-9]+/ && ver == "unknown" {
+      match(cl, /version [0-9]+\.[0-9]+\.[0-9]+[^ ]*/)
+      ver = substr(cl, RSTART, RLENGTH)
+    }
+    cl ~ /^\[[0-9]+\/[0-9]+\] ======/ {
+      if (title != "") { n++; sec[n]=section; sev[n]=severity; ttl[n]=title; dtl[n]=detail }
+      title = ""; detail = ""
+      match(cl, /^\[([0-9]+)/, _a)
+      section = substr(cl, 2, RLENGTH-1) + 0
+      next
+    }
+    cl ~ /^\[(\+\+?|-)\]/ {
+      if (title != "") { n++; sec[n]=section; sev[n]=severity; ttl[n]=title; dtl[n]=detail }
+      title = cl
+      sub(/^\[(\+\+?|-)\][[:space:]]*/, "", title)
+      severity = "medium"
+      if ($0 ~ /\x1b\[01;31m/) severity = "high"
+      else if ($0 ~ /\x1b\[01;33m/) severity = "medium"
+      else if ($0 ~ /\x1b\[01;32m/) severity = "low"
+      detail = ""
+      next
+    }
+    cl ~ /^@/ { next }
+    title != "" && cl != "" {
+      if (detail != "") detail = detail "\\n"
+      gsub(/\\/, "\\\\", cl)
+      gsub(/"/, "\\\"", cl)
+      detail = detail cl
+    }
+    END {
+      if (title != "") { n++; sec[n]=section; sev[n]=severity; ttl[n]=title; dtl[n]=detail }
+      printf "{\n"
+      printf "  \"scan\": {\n"
+      printf "    \"version\": \"%s\",\n", ver
+      printf "    \"hostname\": \"%s\",\n", hostname
+      printf "    \"user\": \"%s\",\n", curuser
+      printf "    \"sudo_version\": \"%s\",\n", sudo_version_header
+      printf "    \"timestamp\": \"\"\n"
+      printf "  },\n"
+      printf "  \"findings\": [\n"
+      for (i = 1; i <= n; i++) {
+        gsub(/\\/, "\\\\", ttl[i])
+        gsub(/"/, "\\\"", ttl[i])
+        printf "    {\"section\": %d, \"severity\": \"%s\", \"title\": \"%s\", \"detail\": \"%s\"}", sec[i], sev[i], ttl[i], dtl[i]
+        if (i < n) printf ","
+        printf "\n"
+      }
+      printf "  ]\n}\n"
+    }
+  ' "$_src" > "$_dst" 2>/dev/null
+}
+
+#------------------------------------------------------
+
 footer() {
   echo -e "\n${GREEN}[*##################### SCAN_COMPLETED ##########################*] ${RESET} "
 }
@@ -2075,7 +2292,7 @@ function ctrl_c() {
   echo "--------"
 }
 
-while getopts "hcaesi:r:p:" opt; do
+while getopts "hcaesijr:p:" opt; do
   case $opt in
   h)
     header
@@ -2093,6 +2310,9 @@ while getopts "hcaesi:r:p:" opt; do
     ;;
   s)
     sudopass="1"
+    ;;
+  j)
+    jsonflag="1"
     ;;
   i)
     import="$OPTARG"
@@ -2144,17 +2364,36 @@ call_each() {
 
 if [ "$path" ]; then
   mkdir -p /$path/sudo_killer-export-$(date +"%d-%m-%y") 2>/dev/null
-  call_each | tee -a /$path/sudo_killer-export-$(date +"%d-%m-%y")/$report 2>/dev/null
+  if [ "$jsonflag" ] && [ -z "$report" ]; then
+    _tmpf=$(mktemp)
+    call_each | tee "$_tmpf" 2>/dev/null
+    generate_json "$_tmpf" "/$path/sudo_killer-export-$(date +"%d-%m-%y")/findings.json"
+    rm -f "$_tmpf"
+  else
+    call_each | tee -a /$path/sudo_killer-export-$(date +"%d-%m-%y")/$report 2>/dev/null
+    [ "$jsonflag" ] && generate_json "/$path/sudo_killer-export-$(date +"%d-%m-%y")/$report" "/$path/sudo_killer-export-$(date +"%d-%m-%y")/findings.json"
+  fi
 else
-  :
   if [ "$report" ] || [ "$export" ]; then
     mkdir -p /tmp/sudo_killer-export-$(date +"%d-%m-%y") 2>/dev/null
-    call_each | tee -a /tmp/sudo_killer-export-$(date +"%d-%m-%y")/$report 2>/dev/null
+    if [ "$jsonflag" ] && [ -z "$report" ]; then
+      _tmpf=$(mktemp)
+      call_each | tee "$_tmpf" 2>/dev/null
+      generate_json "$_tmpf" "/tmp/sudo_killer-export-$(date +"%d-%m-%y")/findings.json"
+      rm -f "$_tmpf"
+    else
+      call_each | tee -a /tmp/sudo_killer-export-$(date +"%d-%m-%y")/$report 2>/dev/null
+      [ "$jsonflag" ] && generate_json "/tmp/sudo_killer-export-$(date +"%d-%m-%y")/$report" "/tmp/sudo_killer-export-$(date +"%d-%m-%y")/findings.json"
+    fi
+  elif [ "$jsonflag" ]; then
+    mkdir -p /tmp/sudo_killer-export-$(date +"%d-%m-%y") 2>/dev/null
+    _tmpf=$(mktemp)
+    call_each | tee "$_tmpf" 2>/dev/null
+    generate_json "$_tmpf" "/tmp/sudo_killer-export-$(date +"%d-%m-%y")/findings.json"
+    rm -f "$_tmpf"
   else
-    :
     call_each 2>/dev/null
   fi
-
 fi
 
 
